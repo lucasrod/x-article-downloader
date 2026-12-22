@@ -128,7 +128,7 @@ const server = http.createServer(async (request, response) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`x-article-downloader web en http://${HOST}:${PORT}`);
+  console.log(`Acervo en http://${HOST}:${PORT}`);
   console.log(`Articulos: ${LIBRARY_ROOT}`);
   console.log(`Catalogo: ${LIBRARY_DB}`);
   console.log(`Almacen: ${LIBRARY_STORE}`);
