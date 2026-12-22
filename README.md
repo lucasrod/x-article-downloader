@@ -68,14 +68,17 @@ Levanta un servidor local en `http://127.0.0.1:4173` (cambiar con `PORT=...`) co
 Por defecto la web descarga en formato `bundle`, para que el lector tenga `article.json` y `signals.json`.
 Usa las mismas env vars que la CLI para la sesion de X: `X_BROWSER_STORAGE_STATE` o `X_BROWSER_CDP_ENDPOINT`.
 
-### Sincronizar bookmarks
+### Sincronizar bookmarks y likes
 
-En la pagina **Agregar** (`#/agregar`), el boton **Sincronizar bookmarks** lee tus bookmarks de X desde el navegador conectado por CDP (del mas reciente al mas viejo), detecta cuales son Articles, saltea los que ya estan en la biblioteca y los descarga con barra de progreso.
+En la pagina **Agregar** (`#/agregar`), **Sincronizar** lee tus bookmarks o likes desde el navegador conectado por CDP, del mas reciente al mas viejo, y descarga lo que pasa el filtro y no esta en la biblioteca.
 
-- **Descargar automaticamente** (default): descarga apenas termina el escaneo. Sin tildar, muestra la lista para elegir cuales bajar.
-- **Solo los N mas recientes** (default 20): el escaneo se detiene al encontrar N articulos nuevos. Destildado, recorre todos los bookmarks.
-- **Detener** corta el escaneo o la cola; lo que ya se descargo queda. Volver a sincronizar retoma desde lo que falta.
-- Cada articulo que falla se reintenta una vez.
+- **Que traer**: solo articulos (default), posts con video, posts con imagenes o todo. Se puede exigir palabras y limitar a ciertos autores.
+- **Dos topes por tanda**: cuantos descargar (default 20, maximo 100) y cuantos posts mirar (default 200, maximo 1000). Corta en el que llegue primero: nunca recorre la cuenta entera.
+- **Seguir con los mas viejos**: pasa por arriba de lo ya revisado y continua desde ahi. Sin tildar, lee solo lo nuevo.
+- **Descargar sin preguntar** (default). Sin tildar, muestra la lista para elegir.
+- **Detener** corta el escaneo o la cola; lo que ya se descargo queda. Cada descarga que falla se reintenta una vez.
+
+Un post comun se guarda igual que un articulo (`article.kind: "post"`), con sus imagenes, videos y posts citados.
 
 Requiere `X_BROWSER_CDP_ENDPOINT` (ver abajo).
 
@@ -84,6 +87,24 @@ La biblioteca muestra el avatar del autor (circulo para personas, cuadrado para 
 ```bash
 npm run web:avatars
 ```
+
+### Leer imagenes y transcribir videos
+
+Es a pedido, desde el lector de cada articulo (**Leer imagenes**, **Transcribir videos**) o por linea de comandos:
+
+```bash
+npm run media -- <slug>                       # un articulo, hasta 10 imagenes y videos
+npm run media -- --recent 3 --images          # los 3 mas recientes con imagenes sin leer
+npm run media -- <slug> --videos --max-minutes 60
+```
+
+Todo corre en tu maquina: las imagenes con Vision de macOS (o `tesseract`), los videos con `ffmpeg` y `whisper-cli`. Usa el modelo de `WHISPER_MODEL` o el que encuentre en `~/whisper-models`. Los videos de mas de 20 minutos y los GIF se saltean. La primera lectura de imagenes compila el lector y puede tardar un par de minutos.
+
+El resultado queda en `media.json`, al lado de `article.json`, y se puede buscar en la biblioteca. Solo `node` sale a la red (`pbs.twimg.com` y `video.twimg.com`): si usas un firewall como LuLu, permitilo.
+
+### Importar una captura de otro navegador
+
+`npm run capture:import -- captura.json` guarda paginas leidas desde un navegador que no se maneja por CDP (por ejemplo, Chrome con la extension de Claude). El archivo es `[{ "url", "fetched_at", "page" }]`, donde `page` es lo que devuelve la funcion que imprime `node ./src/import-capture.js --script` al correrla en la pagina del status.
 
 ### Si X responde 403
 

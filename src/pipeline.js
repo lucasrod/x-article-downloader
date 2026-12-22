@@ -21,6 +21,11 @@ export async function downloadArticle(options, onStage = () => {}) {
     storageState: options.browserStorageState,
     cdpEndpoint: options.browserCdpEndpoint,
   });
+  return saveDocument(article, options, onStage);
+}
+
+// Renderiza y escribe un documento ya capturado, venga de donde venga.
+export async function saveDocument(article, options, onStage = () => {}) {
   const outputPath = path.resolve(options.output ?? defaultOutputPath(article, options.format, options.images));
   const assetsDir = options.images === "download"
     ? path.resolve(options.assetsDir ?? defaultAssetsDir(outputPath, options.format))

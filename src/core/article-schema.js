@@ -10,7 +10,10 @@ export const X_QUOTES_MODES = ["none", "api"];
 export const BRIEF_MODES = ["none", "short", "full"];
 export const CHUNK_MODES = ["none", "headings"];
 
+// kind: "article" (X Article) o "post" (un post comun, con sus imagenes y videos).
+// Los documentos anteriores no lo traen y son todos Articles.
 export function createArticleDocument({
+  kind = "article",
   sourceUrl,
   statusId,
   authorHandle,
@@ -33,11 +36,13 @@ export function createArticleDocument({
       fetched_at: fetchedAt,
     },
     article: {
+      kind,
       title,
       slug,
       blocks,
       embedded_posts: collectEmbeddedPosts(blocks),
       images: collectImages(blocks),
+      videos: collectVideos(blocks),
     },
     rendering: null,
     provenance: {
@@ -57,6 +62,7 @@ export function rebuildDocumentIndexes(document) {
       ...document.article,
       embedded_posts: collectEmbeddedPosts(document.article.blocks),
       images: collectImages(document.article.blocks),
+      videos: collectVideos(document.article.blocks),
     },
   };
 }
@@ -72,6 +78,7 @@ export function collectEmbeddedPosts(blocks) {
       date_iso: block.date_iso,
       text: block.text,
       images: block.images ?? [],
+      videos: block.videos ?? [],
     }));
 }
 
@@ -82,4 +89,10 @@ export function collectImages(blocks) {
       alt: block.alt,
       src: block.src,
     }));
+}
+
+export function collectVideos(blocks) {
+  return blocks
+    .filter((block) => block.type === "video")
+    .map(({ type, ...video }) => video);
 }

@@ -31,6 +31,11 @@ import { createCatalogRoutes, sourceView } from "./catalog-routes.js";
 import { searchCatalog } from "./catalog-search.js";
 import { loadArticleDocs } from "./library.js";
 import { createBookmarkSync } from "./sync.js";
+import { enrichMedia, readSheet } from "../media/enrich.js";
+import { detectImageReader } from "../media/image-reader.js";
+import { DEFAULT_MAX_MINUTES, listMedia, mediaCounts } from "../media/media-sheet.js";
+import { detectTranscriber } from "../media/whisper-transcriber.js";
+import { createXMediaFetcher } from "../media/x-media-fetcher.js";
 
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.PORT || 4173);
@@ -38,6 +43,8 @@ const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "publ
 const LIBRARY_ROOT = path.resolve(DEFAULT_DOWNLOAD_ROOT);
 const LIBRARY_DB = path.resolve(process.env.LIBRARY_DB || "./library/library.sqlite");
 const MAX_JOBS_KEPT = 50;
+// Imagenes y videos por pedido: el resto queda pendiente para la proxima.
+const MEDIA_BATCH = 10;
 
 // Composicion de la biblioteca: dominio + casos de uso con sus adaptadores.
 const LIBRARY_STORE = path.join(path.dirname(LIBRARY_DB), "store");
@@ -79,6 +86,10 @@ const sourceSync = createSourceSyncService({
   now: () => new Date().toISOString(),
   onChange: () => scheduleSourceBroadcast(),
 });
+const [imageReader, transcriber] = await Promise.all([detectImageReader(), detectTranscriber()]);
+const mediaFetcher = createXMediaFetcher();
+// Leer imagenes y transcribir usa toda la maquina: un articulo por vez.
+let mediaRun = null;
 const routeCatalog = createCatalogRoutes({ service: library, sources: sourceSync, covers: coverStore, readJsonBody, readImageBody });
 
 // El progreso de una sincronizacion cambia por cada archivo: se agrupa para
@@ -136,6 +147,8 @@ server.listen(PORT, HOST, () => {
   scheduleSourceBroadcast();
   // Al arrancar se exporta una vez: recoge lo que se haya escrito con el servidor apagado.
   scheduleCatalogExport();
+  if (!imageReader) console.log("Sin lector de imagenes: instala Xcode Command Line Tools (swiftc) o tesseract.");
+  if (!transcriber) console.log("Sin transcriptor de video: hacen falta ffmpeg, whisper-cli y un modelo (WHISPER_MODEL).");
   if (!textExtractor) console.log("pdftotext no esta instalado: los PDFs no van a ser buscables por contenido.");
 });
 
@@ -196,6 +209,10 @@ async function route(request, response) {
     return sendFile(response, resolveInside(articleDir, ...parts.slice(4)), url.searchParams.has("download"));
   }
 
+  if (request.method === "POST" && parts[1] === "articles" && parts[3] === "media" && parts.length === 4) {
+    return sendJson(response, 202, await startMediaRun(parts[2], await readJsonBody(request)));
+  }
+
   if (request.method === "GET" && url.pathname === "/api/jobs") {
     return sendJson(response, 200, { jobs: jobs.map(publicJob) });
   }
@@ -234,6 +251,33 @@ async function route(request, response) {
   }
 
   throw httpError(404, "No encontrado");
+}
+
+async function startMediaRun(slug, body) {
+  if (mediaRun?.status === "running") throw httpError(409, "Ya estoy leyendo imágenes o videos de otro artículo.");
+  const dir = resolveInside(LIBRARY_ROOT, slug);
+  await fs.access(path.join(dir, "article.json")).catch(() => { throw httpError(404, `No hay articulo en ${slug}`); });
+  if (mediaRun?.status === "running") throw httpError(409, "Ya estoy leyendo imágenes o videos de otro artículo.");
+  const run = { slug, kind: body.kind === "video" ? "video" : "image", status: "running", index: 0, total: 0, summary: null, error: null };
+  mediaRun = run;
+  broadcast();
+  // Corre en segundo plano; el progreso llega por SSE.
+  enrichMedia(dir, {
+    fetcher: mediaFetcher,
+    imageReader,
+    transcriber,
+    kinds: [run.kind],
+    limit: MEDIA_BATCH,
+    maxMinutes: Math.max(1, Math.min(240, Number(body.max_minutes) || DEFAULT_MAX_MINUTES)),
+    onProgress: ({ index, total }) => {
+      Object.assign(run, { index, total });
+      broadcast();
+    },
+  })
+    .then((summary) => Object.assign(run, { status: "done", summary }))
+    .catch((error) => Object.assign(run, { status: "error", error: error.message }))
+    .finally(broadcast);
+  return run;
 }
 
 // El servidor usa la sesion de X guardada en tmp/.auth, asi que solo acepta
@@ -323,9 +367,20 @@ async function readArticle(slug) {
     summary,
     document,
     signals: signalsText ? JSON.parse(signalsText) : document?.signals ?? null,
+    media: document ? await articleMedia(articleDir, document) : null,
     markdown: await readOptional("article.md"),
     brief_markdown: await readOptional("brief.md"),
   };
+}
+
+// Lo leido por cada imagen o video, por su direccion original, que es lo que
+// tiene a mano quien dibuja el bloque.
+async function articleMedia(dir, document) {
+  const sheet = await readSheet(dir);
+  const entries = listMedia(document)
+    .filter((media) => sheet.entries[media.key])
+    .map((media) => [media.src ?? media.poster, sheet.entries[media.key]]);
+  return { counts: mediaCounts(document, sheet), by_src: Object.fromEntries(entries) };
 }
 
 async function listFiles(dir, prefix = "") {
@@ -524,7 +579,7 @@ function openEventStream(request, response) {
 }
 
 function eventPayload() {
-  return `data: ${JSON.stringify({ jobs: jobs.map(publicJob), sync: sync.snapshot(), sources: sourceSnapshot })}\n\n`;
+  return `data: ${JSON.stringify({ jobs: jobs.map(publicJob), sync: sync.snapshot(), sources: sourceSnapshot, media: mediaRun })}\n\n`;
 }
 
 function broadcast() {

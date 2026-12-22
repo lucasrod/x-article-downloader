@@ -1,4 +1,4 @@
-// CapturedSource para los articulos de X ya descargados en disco.
+// CapturedSource para los articulos y posts de X ya descargados en disco.
 // La identidad es el status de X; el slug solo dice donde esta la carpeta hoy.
 
 export function createXArticleSource({ loadArticles }) {
@@ -12,7 +12,7 @@ export function createXArticleSource({ loadArticles }) {
         seen.add(key);
         captured.push({
           key,
-          kind: "article",
+          kind: article.kind ?? "article",
           title: article.title,
           authors: [article.author_name || article.author_handle].filter(Boolean),
           ref: { type: "x-article", slug: article.slug, status_url: article.status_url ?? null },

@@ -1,28 +1,58 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { scanBookmarkArticles } from "../providers/x-bookmarks.js";
+import { CONTENT_FILTERS, HISTORY_SOURCES, scanHistory } from "../providers/x-history.js";
 import { getLibraryKeys } from "./library.js";
 
 const MAX_ATTEMPTS = 2;
 const TERMINAL = new Set(["done", "error", "cancelled", "skipped"]);
 const CACHE_FILE = ".bookmarks-cache.json";
+// Topes por tanda: una cuenta puede tener miles de likes y no se recorren todos.
+const MAX_FOUND = 100;
+const MAX_SCAN = 1000;
+const DEFAULT_SETTINGS = { source: "bookmarks", content: "article", text: "", authors: [], auto: true, limit: 20, max_scan: 200, older: false };
 
-// Sincronizacion de bookmarks: escanear -> (revisar) -> descargar, con un solo
+export function resolveSettings(input = {}) {
+  const amount = (value, fallback, max) => Math.max(1, Math.min(max, Math.trunc(Number(value)) || fallback));
+  const authors = Array.isArray(input.authors) ? input.authors : String(input.authors ?? "").split(/[\s,]+/);
+  return {
+    source: Object.hasOwn(HISTORY_SOURCES, input.source) ? input.source : DEFAULT_SETTINGS.source,
+    content: CONTENT_FILTERS.includes(input.content) ? input.content : DEFAULT_SETTINGS.content,
+    text: String(input.text ?? "").trim().slice(0, 200),
+    authors: [...new Set(authors.map((author) => String(author).replace(/^@/, "").toLowerCase()).filter(Boolean))],
+    auto: input.auto !== false,
+    limit: amount(input.limit, DEFAULT_SETTINGS.limit, MAX_FOUND),
+    max_scan: amount(input.max_scan, DEFAULT_SETTINGS.max_scan, MAX_SCAN),
+    older: input.older === true,
+  };
+}
+
+// Lo revisado se recuerda por origen y tipo de contenido. Con filtro de texto o
+// autor no se recuerda: "revisado" ahi no quiere decir que el post no interese.
+export function streamKey({ source, content, text, authors }) {
+  return text || authors.length ? null : `${source}:${content}`;
+}
+
+// Un tramo se guarda solo si no deja un hueco sin revisar debajo.
+export function canRemember({ stopped, complete, reachedSeen, older, firstRun }) {
+  return !stopped && (complete || reachedSeen || older || firstRun);
+}
+
+// Sincronizacion de bookmarks y likes: escanear -> (revisar) -> descargar, con un solo
 // proceso a la vez. Las descargas usan la misma cola de jobs que la pagina Agregar.
 export function createBookmarkSync({ root, cdpEndpoint, enqueue, cancelJobs, onChange }) {
   let state = initialState();
   let stopRequested = false;
   let enqueuing = false;
-  // Ids de status de todos los bookmarks ya revisados (Articles o no), para que
-  // las sincronizaciones siguientes lean solo los nuevos.
+  // Ids de los posts ya revisados de cada origen, para que las sincronizaciones
+  // siguientes lean solo los nuevos o sigan desde donde quedo la anterior.
   const cachePath = path.join(root, CACHE_FILE);
-  let cache = { seen: new Set(), full_scan_at: null, updated_at: null };
+  let streams = new Map();
   const cacheLoaded = loadCache();
 
   function initialState() {
     return {
       status: "idle",
-      settings: { auto: true, limit: 20, full: false },
+      settings: { ...DEFAULT_SETTINGS },
       scan: { scanned: 0, known: 0, duplicates: 0, complete: false, incremental: false, reached_seen: false },
       items: [],
       error: null,
@@ -40,11 +70,10 @@ export function createBookmarkSync({ root, cdpEndpoint, enqueue, cancelJobs, onC
       throw Object.assign(new Error("Ya hay una sincronizacion en curso."), { status: 409 });
     }
 
-    const limit = settings.limit === null ? null : Math.max(1, Math.min(1000, Number(settings.limit) || 20));
     state = {
       ...initialState(),
       status: "scanning",
-      settings: { auto: settings.auto !== false, limit, full: settings.full === true },
+      settings: resolveSettings(settings),
       started_at: new Date().toISOString(),
     };
     stopRequested = false;
@@ -58,13 +87,18 @@ export function createBookmarkSync({ root, cdpEndpoint, enqueue, cancelJobs, onC
   async function scan() {
     await cacheLoaded;
     const keys = await getLibraryKeys(root);
-    const incremental = !state.settings.full;
-    state.scan.incremental = incremental;
-    const result = await scanBookmarkArticles({
+    const { source, content, text, authors, older, limit, max_scan: maxScan } = state.settings;
+    const key = streamKey(state.settings);
+    const seen = streams.get(key)?.seen ?? new Set();
+    state.scan.incremental = !older && seen.size > 0;
+    const result = await scanHistory({
       cdpEndpoint,
-      limit: state.settings.limit,
-      isSeen: incremental && cache.seen.size > 0 ? (statusId) => cache.seen.has(statusId) : null,
-      stopAtKnown: incremental,
+      source,
+      filter: { content, text, authors },
+      limit,
+      maxScan,
+      isSeen: seen.size > 0 ? (statusId) => seen.has(statusId) : null,
+      older: older || !key,
       shouldStop: () => stopRequested,
       isKnown: ({ statusId, titleKey }) => keys.statusIds.has(statusId) || (Boolean(titleKey) && keys.titles.has(titleKey)),
       onProgress: (progress) => {
@@ -83,10 +117,9 @@ export function createBookmarkSync({ root, cdpEndpoint, enqueue, cancelJobs, onC
       reached_seen: result.reachedSeen,
     };
     mergeFound(result.found);
-    // Solo se guarda un tramo que empalma con lo ya revisado (o llega al final):
-    // si el escaneo corto antes, quedarian bookmarks viejos sin revisar debajo.
-    if (!stopRequested && (result.complete || result.reachedSeen)) {
-      await saveCache(result.ids, result.complete);
+    const firstRun = seen.size === 0;
+    if (key && canRemember({ stopped: stopRequested, complete: result.complete, reachedSeen: result.reachedSeen, older, firstRun })) {
+      await remember(key, result.ids, result.complete);
     }
 
     if (stopRequested) return finish("cancelled");
@@ -107,7 +140,7 @@ export function createBookmarkSync({ root, cdpEndpoint, enqueue, cancelJobs, onC
 
   function download(urls) {
     if (state.status !== "review" && state.status !== "scanning") {
-      throw Object.assign(new Error("No hay bookmarks escaneados para descargar."), { status: 409 });
+      throw Object.assign(new Error("No hay posts escaneados para descargar."), { status: 409 });
     }
     const selected = new Set(urls);
     const items = state.items.filter((item) => selected.has(item.url));
@@ -209,24 +242,23 @@ export function createBookmarkSync({ root, cdpEndpoint, enqueue, cancelJobs, onC
 
   async function loadCache() {
     try {
-      const saved = JSON.parse(await fs.readFile(cachePath, "utf8"));
-      cache = { seen: new Set(saved.seen ?? []), full_scan_at: saved.full_scan_at ?? null, updated_at: saved.updated_at ?? null };
+      streams = parseCache(JSON.parse(await fs.readFile(cachePath, "utf8")));
     } catch {
-      // Sin cache: la primera sincronizacion recorre todo.
+      // Sin cache: la primera sincronizacion mira desde lo mas reciente.
     }
   }
 
-  async function saveCache(ids, complete) {
+  async function remember(key, ids, complete) {
     const now = new Date().toISOString();
-    if (complete) {
-      cache.seen = new Set(ids);
-      cache.full_scan_at = now;
-    } else {
-      for (const id of ids) cache.seen.add(id);
-    }
-    cache.updated_at = now;
+    const previous = streams.get(key);
+    streams.set(key, {
+      seen: new Set([...(previous?.seen ?? []), ...ids]),
+      full_scan_at: complete ? now : previous?.full_scan_at ?? null,
+      updated_at: now,
+    });
+    const saved = Object.fromEntries([...streams].map(([name, stream]) => [name, { ...stream, seen: [...stream.seen] }]));
     await fs.mkdir(root, { recursive: true });
-    await fs.writeFile(cachePath, `${JSON.stringify({ seen: [...cache.seen], full_scan_at: cache.full_scan_at, updated_at: cache.updated_at }, null, 2)}\n`);
+    await fs.writeFile(cachePath, `${JSON.stringify({ version: 2, streams: saved }, null, 2)}\n`);
   }
 
   function snapshot() {
@@ -236,9 +268,19 @@ export function createBookmarkSync({ root, cdpEndpoint, enqueue, cancelJobs, onC
       ...state,
       counts,
       cdp_configured: Boolean(cdpEndpoint),
-      cache: { size: cache.seen.size, full_scan_at: cache.full_scan_at, updated_at: cache.updated_at },
+      cache: Object.fromEntries([...streams].map(([key, stream]) => [key, { size: stream.seen.size, updated_at: stream.updated_at }])),
     };
   }
 
   return { start, download, stop, updateFromJobs, snapshot };
+}
+
+// La version 1 guardaba un solo conjunto: el de Articles en bookmarks.
+export function parseCache(saved) {
+  const entries = saved.version === 2 ? Object.entries(saved.streams ?? {}) : [["bookmarks:article", saved]];
+  return new Map(entries.map(([key, stream]) => [key, {
+    seen: new Set(stream.seen ?? []),
+    full_scan_at: stream.full_scan_at ?? null,
+    updated_at: stream.updated_at ?? null,
+  }]));
 }

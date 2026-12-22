@@ -13,7 +13,7 @@ import { invalid, requireName } from "./errors.js";
 // La tapa (`cover`) es una imagen guardada por huella: `file` es
 // "<sha256>.<ext>" y `origin` dice de donde salio (una URL, "pagina 1 del PDF").
 
-export const ITEM_KINDS = ["article", "book", "paper", "notes", "slides", "problem-set", "handwritten", "document"];
+export const ITEM_KINDS = ["article", "post", "book", "paper", "notes", "slides", "problem-set", "handwritten", "document"];
 
 const MAX_TAG_LENGTH = 50;
 

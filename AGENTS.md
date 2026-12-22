@@ -16,8 +16,13 @@ Mantener una pipeline X-first:
 - Extraer desde la URL publica del `status`, no desde `x.com/i/article/...`.
 - Mantener el parseo de X en `src/core/extract.js`.
 - Mantener renderers independientes en `src/core/*`.
-- Mantener providers separados en `src/providers/*` (incluye `x-bookmarks.js`, que lee los bookmarks via CDP).
-- La web vive en `src/web/`: `server.js` (API + cola), `library.js` (indice y busqueda), `sync.js` (sincronizacion de bookmarks).
+- Mantener providers separados en `src/providers/*` (incluye `x-history.js`, que lee bookmarks y likes via CDP, con filtros y topes por tanda).
+- La web vive en `src/web/`: `server.js` (API + cola), `library.js` (indice y busqueda), `sync.js` (sincronizacion de bookmarks y likes).
+- Una sincronizacion siempre tiene tope de descargas y de posts mirados. No agregar modos que recorran la cuenta entera.
+- Las funciones que leen la pagina de X (`readStatusPage`, `readVisiblePosts`) son autocontenidas: corren en `page.evaluate` o inyectadas en otro navegador. Apoyarse en estructura (`article`, `/status/<id>`, `data-article-part`, etiquetas HTML), no en clases CSS ni en `data-testid`, que X saco en 2026. Sus fixtures estan en `test/fixtures/`.
+- Un post comun es un documento con `article.kind: "post"`; sin `kind` es un Article.
+- La lectura de imagenes y videos vive en `src/media/`: `media-sheet.js` es puro, `enrich.js` el caso de uso, el resto adaptadores (Vision/tesseract, whisper, CDN de X). Es siempre a pedido y por tandas. El resultado va en `media.json`, nunca en `article.json` ni en el Markdown.
+- Solo `x-media-fetcher.js` sale a la red, y solo a los hosts del CDN de X; ffmpeg y whisper reciben archivos locales.
 - La biblioteca virtual vive en `src/library/` con arquitectura hexagonal:
   - `domain/`: Item, Carpeta, Lista de lectura y sus reglas. Puro: sin imports de Node, HTTP, SQLite ni filesystem.
   - `application/`: casos de uso (`library-service.js`) y puertos (`ports.js`).
@@ -68,4 +73,5 @@ Mantener una pipeline X-first:
 - `node ./src/cli.js '<status-url>' --format json --signals x-basic --x-provider x-api`
 - `node ./src/mcp/server.js`
 - `npm run web` y abrir `http://127.0.0.1:4173`
-- `npm test` (dominio, casos de uso y busqueda de la biblioteca)
+- `npm run media -- <slug>`
+- `npm test` (dominio, casos de uso, busqueda, lector de X y media)
