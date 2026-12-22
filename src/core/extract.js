@@ -2,6 +2,7 @@ import { chromium } from "playwright";
 import { createArticleDocument } from "./article-schema.js";
 import { extractStatusId, slugify } from "./utils.js";
 
+// Captura un status de X: un Article o, si el status no tiene uno, el post comun.
 export async function extractArticle(url, timeout, options = {}) {
   const browser = options.cdpEndpoint
     ? await chromium.connectOverCDP(options.cdpEndpoint)
@@ -28,54 +29,24 @@ export async function extractArticle(url, timeout, options = {}) {
         blockedStatus = response.status();
         break;
       }
-      await page.waitForTimeout(5000 + attempt * 1500);
 
-      try {
-        await page.locator('[data-testid="twitter-article-title"]').first().waitFor({
-          state: "visible",
-          timeout: 12000,
-        });
-      } catch {
-        // Seguimos: a veces el titulo queda en DOM sin pasar por visible.
-      }
+      await page.waitForSelector(`${ARTICLE_BODY}, ${LEGACY_ARTICLE_TITLE}`, { timeout: 12000 }).catch(() => {});
+      await page.waitForTimeout(1500 * attempt);
+      await expandCondensedPosts(page);
 
-      const showMoreButtons = page.locator('div[data-contents="true"] [data-testid="tweet-text-show-more-link"]');
-      const buttonCount = await showMoreButtons.count();
-      for (let index = 0; index < buttonCount; index += 1) {
-        try {
-          await showMoreButtons.nth(index).click({ timeout: 1000 });
-        } catch {
-          // Si el boton no responde, seguimos con la version condensada.
-        }
-      }
-
-      await page.waitForTimeout(1000);
-
-      let article = await extractArticleFromCurrentPage(page);
-      if (!article) {
+      let captured = await capturePage(page, url);
+      if (!captured) {
         const articleUrl = await findArticleUrl(page);
         if (articleUrl) {
-          await page.goto(articleUrl, {
-            waitUntil: "domcontentloaded",
-            timeout,
-          });
-          await page.waitForTimeout(5000 + attempt * 1500);
-          article = await extractArticleFromCurrentPage(page);
+          await page.goto(articleUrl, { waitUntil: "domcontentloaded", timeout });
+          await page.waitForSelector(`${ARTICLE_BODY}, ${LEGACY_ARTICLE_TITLE}`, { timeout: 12000 }).catch(() => {});
+          await page.waitForTimeout(1500 * attempt);
+          captured = await capturePage(page, url);
         }
       }
 
-      if (article) {
-        return createArticleDocument({
-          sourceUrl: url,
-          statusId: extractStatusId(url),
-          authorHandle: article.authorHandle,
-          authorName: article.authorName,
-          authorAvatar: await readAuthorAvatar(page, article.authorHandle),
-          fetchedAt: new Date().toISOString(),
-          title: article.title,
-          slug: slugify(article.title),
-          blocks: article.blocks,
-        });
+      if (captured) {
+        return documentFromCapture(captured, { url });
       }
     }
 
@@ -86,11 +57,288 @@ export async function extractArticle(url, timeout, options = {}) {
         + "--browser-cdp-endpoint http://127.0.0.1:9222 (o X_BROWSER_CDP_ENDPOINT).",
       );
     }
-    throw new Error("No pude encontrar un Article en esa URL. Usa la URL publica del status que contiene el articulo.");
+    throw new Error("No pude leer un Article ni un post en esa URL. Usa la URL publica del status.");
   } finally {
     // Con CDP, browser.close() solo desconecta: la pestaña quedaria abierta en el navegador.
     await page.close().catch(() => {});
     await browser.close();
+  }
+}
+
+const ARTICLE_BODY = '[data-article-part="body"]';
+const LEGACY_ARTICLE_TITLE = '[data-testid="twitter-article-title"]';
+
+async function expandCondensedPosts(page) {
+  const buttons = page.locator('div[data-contents="true"] [data-testid="tweet-text-show-more-link"]');
+  for (let index = 0; index < await buttons.count(); index += 1) {
+    // Si el boton no responde, seguimos con la version condensada.
+    await buttons.nth(index).click({ timeout: 1000 }).catch(() => {});
+  }
+}
+
+async function capturePage(page, url) {
+  const captured = await page.evaluate(readStatusPage, extractStatusId(url));
+  if (captured) return captured;
+  const legacy = await extractArticleFromCurrentPage(page);
+  if (!legacy) return null;
+  return { ...legacy, kind: "article", authorAvatar: await readAuthorAvatar(page, legacy.authorHandle) };
+}
+
+// Pasa lo leido de la pagina al documento normalizado. Tambien lo usa la
+// importacion de capturas hechas desde otro navegador (src/import-capture.js).
+export function documentFromCapture(captured, { url, fetchedAt = new Date().toISOString() }) {
+  const statusId = extractStatusId(url);
+  const isPost = captured.kind === "post";
+  const title = isPost ? postTitle(captured) : captured.title;
+  return createArticleDocument({
+    kind: isPost ? "post" : "article",
+    sourceUrl: url,
+    statusId,
+    authorHandle: captured.authorHandle,
+    authorName: captured.authorName,
+    authorAvatar: captured.authorAvatar ?? null,
+    fetchedAt,
+    title,
+    // Dos posts pueden empezar igual: el id evita que uno pise la carpeta del otro.
+    slug: isPost ? `${slugify(title).slice(0, 55).replace(/-+$/, "")}-${statusId}` : slugify(title),
+    blocks: captured.blocks,
+  });
+}
+
+// Un post no tiene titulo: se usa su primera linea, sin links ni marcas.
+function postTitle(captured) {
+  const text = captured.blocks.find((block) => block.type === "paragraph")?.text ?? "";
+  const line = text
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/https?:\/\/\S+/g, "")
+    .replace(/[*`]+/g, "")
+    .split("\n")
+    .map((entry) => entry.trim())
+    .find(Boolean);
+  if (!line) return `Post de ${captured.authorHandle ?? "X"}`;
+  if (line.length <= 90) return line;
+  const cut = line.slice(0, 90);
+  return `${cut.slice(0, cut.lastIndexOf(" ") > 40 ? cut.lastIndexOf(" ") : 90)}…`;
+}
+
+// Lee el status abierto: { kind: "article" | "post", title, authorName, authorHandle,
+// authorAvatar, blocks }, o null si la pagina todavia no cargo.
+// Corre dentro de la pagina (page.evaluate o inyectada en el navegador): no puede
+// usar nada de este modulo.
+export function readStatusPage(statusId) {
+  const topLevel = [...document.querySelectorAll("article")].filter((node) => !node.parentElement?.closest("article"));
+  const linksTo = (node, id) => [...node.querySelectorAll("a[href]")]
+    .some((link) => new RegExp(`/(status|article)/${id}(/|$)`).test(new URL(link.href, document.baseURI).pathname));
+  const root = topLevel.find((node) => node.querySelector('[data-article-part="body"]'))
+    ?? topLevel.find((node) => linksTo(node, statusId))
+    ?? topLevel[0];
+  // El DOM anterior (data-testid) lo lee extractArticleFromCurrentPage.
+  if (!root || root.matches("[data-testid]")) return null;
+
+  const author = readAuthor(root);
+  const body = root.querySelector('[data-article-part="body"]');
+  if (body) {
+    const title = root.querySelector('[data-article-part="title"], h1')?.textContent.trim();
+    const blocks = readBlocks(body);
+    return title && blocks.length ? { kind: "article", title, ...author, blocks } : null;
+  }
+
+  const own = (node) => node.closest("article") === root;
+  // La tarjeta de un Article sin cuerpo quiere decir que falta cargar.
+  const hasArticleCard = [...root.querySelectorAll("span, div")]
+    .some((node) => own(node) && node.childElementCount === 0 && /^(Article|Artículo)$/.test(node.textContent.trim()));
+  if (hasArticleCard) return null;
+
+  const blocks = [];
+  const textNode = [...root.querySelectorAll('[dir="auto"][lang]')].find(own);
+  if (textNode) {
+    for (const text of inline(textNode).split(/\n{2,}/)) {
+      if (text.trim()) blocks.push({ type: "paragraph", text: text.trim() });
+    }
+  }
+  blocks.push(...readMedia(root, own));
+  for (const nested of root.querySelectorAll("article")) {
+    if (nested.parentElement.closest("article") === root) blocks.push(readEmbeddedPost(nested));
+  }
+  return blocks.length ? { kind: "post", title: null, ...author, blocks } : null;
+
+  function readAuthor(node) {
+    const inside = (child) => child.closest("article") === node;
+    const labels = [...node.querySelectorAll("span, div, a")]
+      .filter((child) => inside(child) && child.childElementCount === 0 && child.textContent.trim())
+      .map((child) => child.textContent.trim());
+    const handleAt = labels.findIndex((text) => /^@\w{1,20}$/.test(text));
+    const handle = labels[handleAt] ?? null;
+    const profile = handle && `/${handle.slice(1)}`.toLowerCase();
+    const linkedName = profile && [...node.querySelectorAll("a[href]")]
+      .filter((link) => inside(link) && new URL(link.href, document.baseURI).pathname.toLowerCase() === profile)
+      .map((link) => link.textContent.trim())
+      .find((text) => text && !text.startsWith("@"));
+    // En un post citado el nombre no es un link: es el texto anterior al @usuario.
+    const name = linkedName || labels[handleAt - 1];
+    const avatar = [...node.querySelectorAll("img")].find((image) => inside(image) && image.src.includes("/profile_images/"));
+    let round = false;
+    for (let step = avatar, depth = 0; step && depth < 5; step = step.parentElement, depth += 1) {
+      const radius = getComputedStyle(step).borderRadius;
+      if (radius === "50%" || parseFloat(radius) >= 100) round = true;
+    }
+    return {
+      authorName: name || null,
+      authorHandle: handle,
+      authorAvatar: avatar ? { url: avatar.src, shape: round ? "circle" : "square" } : null,
+    };
+  }
+
+  // Los bloques vienen repartidos en divs contenedores sin significado: se bajan
+  // hasta encontrar una etiqueta con sentido.
+  function readBlocks(node) {
+    const found = [];
+    for (const child of node.children) {
+      const tag = child.tagName;
+      if (tag === "STYLE" || tag === "SCRIPT" || tag === "BUTTON" || tag === "SVG" || tag === "svg") continue;
+      if (tag === "ARTICLE") {
+        found.push(readEmbeddedPost(child));
+      } else if (tag === "HR") {
+        found.push({ type: "separator" });
+      } else if (tag === "PRE") {
+        found.push({
+          type: "code",
+          language: child.closest("[data-language]")?.dataset.language ?? "",
+          text: child.textContent.replace(/\n$/, ""),
+        });
+      } else if (tag === "FIGURE") {
+        const embedded = [...child.querySelectorAll("article")].filter((entry) => !entry.parentElement.closest("article")?.closest("figure"));
+        if (embedded.length) found.push(...embedded.map(readEmbeddedPost));
+        else found.push(...readMedia(child, () => true));
+      } else if (/^H[1-6]$/.test(tag)) {
+        found.push({ type: "heading", level: Number(tag[1]), text: inline(child) });
+      } else if (tag === "UL" || tag === "OL") {
+        const items = [...child.querySelectorAll(":scope > li")].map(inline).filter(Boolean);
+        if (items.length) found.push({ type: "list", ordered: tag === "OL", items });
+      } else if (tag === "BLOCKQUOTE") {
+        found.push({ type: "blockquote", text: inline(child) });
+      } else if (tag === "TABLE") {
+        const rows = [...child.rows].map((row) => [...row.cells].map((cell) => inline(cell).replace(/\s+/g, " ")).join(" | "));
+        found.push({ type: "code", language: "", text: rows.join("\n") });
+      } else if (tag === "P") {
+        const text = inline(child);
+        if (text) found.push({ type: "paragraph", text });
+      } else if (child.querySelector("p, h1, h2, h3, h4, h5, h6, ul, ol, pre, figure, blockquote, hr, table, article, img, video")) {
+        const nested = readBlocks(child);
+        if (nested.length) found.push(...nested);
+        else found.push(...readMedia(child, () => true));
+      } else {
+        const text = inline(child);
+        if (text) found.push({ type: "paragraph", text });
+      }
+    }
+    return found;
+  }
+
+  function readMedia(node, accept) {
+    const caption = node.querySelector("figcaption")?.textContent.trim();
+    const media = [];
+    for (const element of node.querySelectorAll("img, video")) {
+      if (!accept(element)) continue;
+      if (element.tagName === "VIDEO") {
+        media.push(readVideo(element, caption));
+      } else if (/^\/media\//.test(new URL(element.src, document.baseURI).pathname)) {
+        const alt = element.getAttribute("alt");
+        media.push({ type: "image", alt: (alt && alt !== "Image" && alt) || caption || "Image", src: element.src });
+      }
+    }
+    return media.filter((entry, index) => media.findIndex((other) => other.src === entry.src && other.media_id === entry.media_id) === index);
+  }
+
+  function readVideo(element, caption) {
+    const poster = element.poster || null;
+    const mediaId = poster?.match(/(?:video_thumb|tweet_video_thumb)\/([\w-]+)/)?.[1] ?? null;
+    // El player usa mp4 directo o un blob; en ese caso la lista HLS quedo entre
+    // los recursos que ya cargo la pagina (la maestra es la de ruta mas corta).
+    const direct = element.currentSrc || element.src || "";
+    const loaded = performance.getEntriesByType("resource")
+      .map((entry) => entry.name)
+      .filter((name) => name.includes("video.twimg.com") && mediaId && name.includes(`/${mediaId}/`) && /\.(m3u8|mp4)(\?|$)/.test(name))
+      .sort((left, right) => left.split("/").length - right.split("/").length);
+    const seconds = Number.isFinite(element.duration) ? Math.round(element.duration) : null;
+    return {
+      type: "video",
+      alt: caption || "Video",
+      src: direct.startsWith("https://") ? direct : loaded[0] ?? null,
+      poster,
+      media_id: mediaId,
+      duration_seconds: seconds || null,
+      gif: Boolean(poster?.includes("tweet_video_thumb")),
+    };
+  }
+
+  function readEmbeddedPost(node) {
+    const inside = (child) => child.closest("article") === node;
+    const nestedAuthor = readAuthor(node);
+    const path = [...node.querySelectorAll('a[href*="/status/"]')]
+      .map((link) => new URL(link.href, document.baseURI).pathname.match(/^\/(\w+)\/status\/(\d+)/))
+      .find(Boolean);
+    const text = [...node.querySelectorAll('[dir="auto"][lang]')].find(inside);
+    const time = node.querySelector("time");
+    const media = readMedia(node, inside);
+    return {
+      type: "embedded_post",
+      url: path ? `https://x.com/${path[1]}/status/${path[2]}` : null,
+      id: path?.[2] ?? null,
+      author: { name: nestedAuthor.authorName, handle: nestedAuthor.authorHandle },
+      date_text: time?.textContent.trim() ?? null,
+      date_iso: time?.getAttribute("datetime") ?? null,
+      text: (text ? text.innerText : node.innerText).trim(),
+      images: media.filter((entry) => entry.type === "image").map(({ alt, src }) => ({ alt, src })),
+      videos: media.filter((entry) => entry.type === "video"),
+    };
+  }
+
+  function inline(node) {
+    const pieces = [];
+    walk(node);
+    return pieces.join("")
+      .replace(/\u00a0/g, " ")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n[ \t]+/g, "\n")
+      .replace(/[ \t]{2,}/g, " ")
+      .trim();
+
+    function walk(current) {
+      if (current.nodeType === 3) {
+        pieces.push(current.textContent);
+        return;
+      }
+      if (current.nodeType !== 1 || /^(BUTTON|SVG|STYLE)$/i.test(current.tagName)) return;
+      if (current.tagName === "BR") {
+        pieces.push("\n");
+        return;
+      }
+      if (current.tagName === "IMG") {
+        // Los emojis pueden venir como imagen, con el caracter en el alt.
+        if (/emoji/.test(current.src)) pieces.push(current.alt);
+        return;
+      }
+      if (current.tagName === "A") {
+        const text = current.textContent.replace(/\s+/g, " ").trim();
+        const href = new URL(current.getAttribute("href") ?? "", document.baseURI).href;
+        if (!text) return;
+        // En un post, menciones y hashtags se leen mejor como texto.
+        pieces.push(/^[@#$]\w+$/.test(text) ? text : `[${text}](${href})`);
+        return;
+      }
+      // X anida <b><strong>: se marca una sola vez, en el elemento de adentro.
+      const marker = current.tagName === "CODE" ? "`"
+        : current.tagName === "STRONG" || (current.tagName === "B" && !current.querySelector("strong")) ? "**"
+          : current.tagName === "EM" || (current.tagName === "I" && !current.querySelector("em")) ? "*" : "";
+      const from = pieces.length;
+      current.childNodes.forEach(walk);
+      if (!marker) return;
+      const content = pieces.splice(from).join("");
+      // "** texto**" no es Markdown valido: los espacios quedan afuera de la marca.
+      const [, before, core, after] = content.match(/^(\s*)([\s\S]*?)(\s*)$/);
+      pieces.push(core ? `${before}${marker}${core}${marker}${after}` : content);
+    }
   }
 }
 

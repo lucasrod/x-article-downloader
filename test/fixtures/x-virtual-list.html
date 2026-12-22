@@ -1,0 +1,18 @@
+<!doctype html><body style="margin:0"><main id="list" style="position:relative"></main>
+<script>
+  // Como la lista de X: 60 posts de alturas distintas, y en la pagina solo los cercanos a la pantalla.
+  const heights = Array.from({ length: 60 }, (_, index) => 140 + (index * 97) % 620);
+  const tops = heights.map((_, index) => heights.slice(0, index).reduce((sum, height) => sum + height, 0));
+  const list = document.getElementById("list");
+  list.style.height = `${tops.at(-1) + heights.at(-1)}px`;
+  function draw() {
+    const from = scrollY - 500;
+    const to = scrollY + innerHeight + 500;
+    list.innerHTML = heights.map((height, index) => (tops[index] + height < from || tops[index] > to ? "" : `
+      <div data-index="${index}" style="position:absolute;top:${tops[index]}px;height:${height}px"><article>
+        <span>Ana</span><span>@ana</span><a href="https://x.com/ana/status/${1000 + index}">1h</a>
+        <div dir="auto" lang="es">Post ${index}</div></article></div>`)).join("");
+  }
+  addEventListener("scroll", draw);
+  draw();
+</script>

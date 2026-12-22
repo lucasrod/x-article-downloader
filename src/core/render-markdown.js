@@ -51,6 +51,11 @@ function renderBlock(block, options) {
       return `\`\`\`${block.language}\n${block.text}\n\`\`\``;
     case "image":
       return `![${escapeBrackets(block.alt || "Image")}](${block.src})`;
+    case "video": {
+      const label = `${block.gif ? "GIF" : "Video"}${block.duration_seconds ? ` (${formatDuration(block.duration_seconds)})` : ""}`;
+      const caption = block.alt && block.alt !== "Video" ? `: ${escapeBrackets(block.alt)}` : "";
+      return block.src ? `[${label}${caption}](${block.src})` : `${label}${caption}`;
+    }
     case "embedded_post":
       return renderEmbeddedPost(block, options);
     default:
@@ -83,6 +88,12 @@ function renderEmbeddedPost(block, options) {
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+export function formatDuration(totalSeconds) {
+  const seconds = Math.round(totalSeconds);
+  const parts = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60];
+  return (parts[0] ? parts : parts.slice(1)).map((part, index) => index ? String(part).padStart(2, "0") : part).join(":");
 }
 
 function cleanupInlineMarkdown(text) {

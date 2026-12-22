@@ -1,5 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { MEDIA_FILE, readSheet } from "../media/enrich.js";
+import { mediaText } from "../media/media-sheet.js";
 
 // Busqueda de texto, filtros y facetas sobre "docs" en memoria.
 // Los docs de articulos salen de downloads/articles (el indice se reconstruye
@@ -40,6 +42,7 @@ export const LANGUAGE_LABELS = {
 
 export const KIND_LABELS = {
   article: "Artículo de X",
+  post: "Post de X",
   book: "Libro",
   paper: "Paper",
   notes: "Notas de curso",
@@ -51,6 +54,8 @@ export const KIND_LABELS = {
 
 export const FEATURES = {
   images: "Con imágenes",
+  video: "Con video",
+  media_text: "Con imágenes o video leídos",
   embeds: "Con posts embebidos",
   comments: "Con comentarios",
   file: "Con archivo PDF",
@@ -117,11 +122,12 @@ export async function loadArticleDocs(root) {
 
   const stamps = await Promise.all(entries.map(async (entry) => {
     const dir = path.join(root, entry.name);
-    const [json, signals] = await Promise.all([
+    const [json, signals, media] = await Promise.all([
       fs.stat(path.join(dir, "article.json")).then((stat) => stat.mtimeMs).catch(() => 0),
       fs.stat(path.join(dir, "signals.json")).then((stat) => stat.mtimeMs).catch(() => 0),
+      fs.stat(path.join(dir, MEDIA_FILE)).then((stat) => stat.mtimeMs).catch(() => 0),
     ]);
-    return `${entry.name}:${json}:${signals}`;
+    return `${entry.name}:${json}:${signals}:${media}`;
   }));
   const signature = stamps.sort().join("|");
   if (signature === cache.signature) {
@@ -140,14 +146,19 @@ async function indexArticle(dir, slug) {
     .catch(() => document.signals ?? null);
 
   const blocks = document.article.blocks ?? [];
-  const content = blocks.map(blockText).filter(Boolean).join("\n\n");
-  const words = content.match(/\S+/g)?.length ?? 0;
+  const text = blocks.map(blockText).filter(Boolean).join("\n\n");
+  const words = text.match(/\S+/g)?.length ?? 0;
+  // Lo leido en imagenes y videos se busca igual que el texto, pero no cuenta
+  // para el largo de lectura.
+  const mediaContent = mediaText(await readSheet(dir).catch(() => null));
+  const content = [text, mediaContent].filter(Boolean).join("\n\n");
   const title = document.article.title ?? slug;
   const authorName = document.source.author_name ?? "";
   const authorHandle = document.source.author_handle ?? "";
 
   return createDoc({
     slug,
+    kind: document.article.kind ?? "article",
     title,
     content,
     author_name: authorName,
@@ -160,7 +171,9 @@ async function indexArticle(dir, slug) {
     words,
     reading_minutes: Math.max(1, Math.round(words / WORDS_PER_MINUTE)),
     image_count: document.article.images?.length ?? 0,
-    thumbnail: thumbnailUrl(slug, document.article.images?.[0]?.src),
+    video_count: document.article.videos?.length ?? 0,
+    has_media_text: Boolean(mediaContent),
+    thumbnail: thumbnailUrl(slug, document.article.images?.[0]?.src ?? document.article.videos?.[0]?.poster),
     embed_count: document.article.embedded_posts?.length ?? 0,
     reply_count: signals?.conversation?.reply_count_collected ?? 0,
   });
@@ -185,6 +198,8 @@ export function createDoc(fields) {
     pages: null,
     published: null,
     image_count: 0,
+    video_count: 0,
+    has_media_text: false,
     thumbnail: null,
     embed_count: 0,
     reply_count: 0,
@@ -269,6 +284,7 @@ function publicFields(doc) {
     pages: doc.pages ?? null,
     published: doc.published ?? null,
     image_count: doc.image_count,
+    video_count: doc.video_count,
     thumbnail: doc.thumbnail,
     embed_count: doc.embed_count,
     reply_count: doc.reply_count,
@@ -459,6 +475,8 @@ const sizeOf = (doc) => (doc.pages != null ? doc.pages * WORDS_PER_PAGE : doc.wo
 
 function hasFeature(doc, feature) {
   if (feature === "images") return doc.image_count > 0;
+  if (feature === "video") return doc.video_count > 0;
+  if (feature === "media_text") return doc.has_media_text;
   if (feature === "embeds") return doc.embed_count > 0;
   if (feature === "comments") return doc.reply_count > 0;
   if (feature === "file") return Boolean(doc.file);

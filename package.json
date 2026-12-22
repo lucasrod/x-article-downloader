@@ -20,7 +20,9 @@
     "test:sample": "node ./src/cli.js 'https://x.com/shannholmberg/status/2055335043904492011'",
     "test:sample:json": "node ./src/cli.js 'https://x.com/shannholmberg/status/2055335043904492011' --format md+json",
     "test:sample:bundle": "node ./src/cli.js 'https://x.com/shannholmberg/status/2055335043904492011' --format bundle",
-    "test": "node --test"
+    "test": "node --test",
+    "media": "node ./src/media/cli.js",
+    "capture:import": "node ./src/import-capture.js"
   },
   "engines": {
     "node": ">=22.13"
