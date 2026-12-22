@@ -4,7 +4,7 @@ import { after, before, test } from "node:test";
 import { chromium } from "playwright";
 import { documentFromCapture, readStatusPage } from "../src/core/extract.js";
 import { renderMarkdown } from "../src/core/render-markdown.js";
-import { createHistoryWalk, matchesFilter, readVisiblePosts } from "../src/providers/x-history.js";
+import { createHistoryWalk, followList, matchesFilter, readVisiblePosts } from "../src/providers/x-history.js";
 
 const fixture = (name) => fs.readFile(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
 let browser;
@@ -96,6 +96,20 @@ test("recorrido: lo nuevo para al llegar a lo revisado; lo mas viejo lo pasa de 
   const older = createHistoryWalk({ isKnown: nothingKnown, isSeen, older: true, limit: 2, maxScan: 50 });
   older.take(range(1, 8));
   assert.deepEqual([older.reachedSeen(), older.ids()], [false, ["5", "6"]]);
+});
+
+test("recorrido: en una lista virtualizada no se saltea ningun post", async () => {
+  await page.setContent(await fixture("x-virtual-list.html"), { waitUntil: "domcontentloaded" });
+  const walk = createHistoryWalk({ filter: { content: "any" }, isKnown: nothingKnown, limit: 100, maxScan: 100 });
+  const complete = await followList(page, walk, { pauseMs: 60 });
+  assert.equal(complete, true);
+  assert.equal(walk.gap(), false);
+  assert.deepEqual(walk.ids(), Array.from({ length: 60 }, (_, index) => String(1000 + index)));
+
+  const jumped = createHistoryWalk({ isKnown: nothingKnown, limit: 100, maxScan: 100 });
+  jumped.take(range(1, 3));
+  jumped.take(range(6, 8));
+  assert.equal(jumped.gap(), true);
 });
 
 test("filtro: contenido, palabras sin tildes y autor", () => {

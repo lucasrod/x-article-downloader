@@ -62,21 +62,32 @@ export async function scanHistory({
     }
     await page.waitForSelector("article", { timeout: 5000 });
 
-    let idle = 0;
-    while (idle < MAX_IDLE_ROUNDS && !walk.done() && !shouldStop()) {
-      const added = walk.take(await page.evaluate(readVisiblePosts));
-      onProgress(walk.progress());
-      if (walk.done()) break;
-      idle = added === 0 ? idle + 1 : 0;
-      await page.mouse.wheel(0, 3000);
-      await page.waitForTimeout(SCROLL_PAUSE_MS);
-    }
-
-    return { ...walk.progress(), ids: walk.ids(), reachedSeen: walk.reachedSeen(), complete: idle >= MAX_IDLE_ROUNDS };
+    const complete = await followList(page, walk, { shouldStop, onProgress });
+    return { ...walk.progress(), ids: walk.ids(), reachedSeen: walk.reachedSeen(), gap: walk.gap(), complete };
   } finally {
     await page.close().catch(() => {});
     await browser.close().catch(() => {});
   }
+}
+
+// Baja por la lista hasta que el recorrido termina o no aparece nada mas;
+// devuelve true si llego al final. X solo mantiene en la pagina los posts cercanos
+// a la pantalla: se avanza hasta el ultimo leido, no una distancia fija, para que
+// cada lectura se solape con la anterior y no quede ninguno sin ver.
+export async function followList(page, walk, { shouldStop = () => false, onProgress = () => {}, pauseMs = SCROLL_PAUSE_MS } = {}) {
+  let idle = 0;
+  while (idle < MAX_IDLE_ROUNDS && !walk.done() && !shouldStop()) {
+    const added = walk.take(await page.evaluate(readVisiblePosts));
+    onProgress(walk.progress());
+    if (walk.done()) break;
+    idle = added === 0 ? idle + 1 : 0;
+    await page.evaluate(() => {
+      const posts = [...document.querySelectorAll("article")].filter((node) => !node.parentElement?.closest("article"));
+      posts.at(-1)?.scrollIntoView({ block: "start" });
+    });
+    await page.waitForTimeout(pauseMs);
+  }
+  return idle >= MAX_IDLE_ROUNDS;
 }
 
 // Las decisiones del recorrido, sin navegador: que se cuenta, que se guarda y
@@ -89,6 +100,7 @@ export function createHistoryWalk({ filter = {}, isKnown, isSeen = null, older =
   let seenRun = 0;
   let knownRun = 0;
   let reachedSeen = false;
+  let gap = false;
   let scanned = 0;
   let known = 0;
   let duplicates = 0;
@@ -97,6 +109,9 @@ export function createHistoryWalk({ filter = {}, isKnown, isSeen = null, older =
 
   function take(posts) {
     let added = 0;
+    // Dos lecturas seguidas sin ningun post en comun: algo quedo en el medio.
+    const readable = posts.filter((post) => post.id);
+    if (visited.size && readable.length && !readable.some((post) => visited.has(post.id))) gap = true;
     for (const post of posts) {
       if (done()) break;
       if (!post.id || visited.has(post.id)) continue;
@@ -144,6 +159,7 @@ export function createHistoryWalk({ filter = {}, isKnown, isSeen = null, older =
     done,
     ids: () => [...ids],
     reachedSeen: () => reachedSeen,
+    gap: () => gap,
     progress: () => ({ scanned, known, duplicates, found: [...found] }),
   };
 }

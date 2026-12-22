@@ -138,4 +138,5 @@ test("sync: siempre hay topes, y la memoria es por origen y contenido", () => {
   assert.equal(canRemember({ ...cut, firstRun: true }), true);
   assert.equal(canRemember({ ...cut, older: true }), true);
   assert.equal(canRemember({ ...cut, older: true, stopped: true }), false);
+  assert.equal(canRemember({ ...cut, older: true, gap: true }), false);
 });

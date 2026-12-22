@@ -33,8 +33,8 @@ export function streamKey({ source, content, text, authors }) {
 }
 
 // Un tramo se guarda solo si no deja un hueco sin revisar debajo.
-export function canRemember({ stopped, complete, reachedSeen, older, firstRun }) {
-  return !stopped && (complete || reachedSeen || older || firstRun);
+export function canRemember({ stopped, gap, complete, reachedSeen, older, firstRun }) {
+  return !stopped && !gap && (complete || reachedSeen || older || firstRun);
 }
 
 // Sincronizacion de bookmarks y likes: escanear -> (revisar) -> descargar, con un solo
@@ -118,7 +118,7 @@ export function createBookmarkSync({ root, cdpEndpoint, enqueue, cancelJobs, onC
     };
     mergeFound(result.found);
     const firstRun = seen.size === 0;
-    if (key && canRemember({ stopped: stopRequested, complete: result.complete, reachedSeen: result.reachedSeen, older, firstRun })) {
+    if (key && canRemember({ stopped: stopRequested, gap: result.gap, complete: result.complete, reachedSeen: result.reachedSeen, older, firstRun })) {
       await remember(key, result.ids, result.complete);
     }
 
